@@ -183,7 +183,7 @@ class InnerFoldPanel(wx.Panel):
             (_("Export data"), exporter.TaskPanel),
             (_("Tractography"), tractography.TaskPanel),
             (_("E-Field"), efield.TaskPanel),
-            (_("Simnibs"), simnibs.TaskPanel),
+            (_("SimNIBS"), simnibs.TaskPanel),
             (_("fMRI support"), fmrisupport.TaskPanel),
             # (_("MEP mapping"), mepmapping.TaskPanel), # TODO: Add marker file import and export colored stl
         ]

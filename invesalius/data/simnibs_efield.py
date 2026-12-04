@@ -32,12 +32,12 @@ from vtkmodules.vtkFiltersCore import vtkCutter
 from vtkmodules.vtkFiltersGeneral import vtkTransformPolyDataFilter
 from vtkmodules.vtkIOLegacy import vtkPolyDataReader
 from vtkmodules.vtkIOXML import vtkXMLPolyDataReader
-from vtkmodules.vtkRenderingCore import vtkPolyDataMapper
 
 import invesalius.constants as const
 import invesalius.data.slice_ as sl
 import invesalius.project as prj
-from invesalius.data.visualization.surface_map_visualizer import ColorBar
+from invesalius.data.visualization.surface_map_visualizer import ColorBar, SurfaceMap
+from invesalius.data.visualization.surface_painting import SurfacePainting
 from invesalius.i18n import tr as _
 from invesalius.pubsub import pub as Publisher
 
@@ -46,7 +46,7 @@ log = logging.getLogger(__name__)
 _HIGHLIGHT_RGB = (255, 165, 0)
 _ARROW_LENGTH = 10.0
 
-_EFIELD_ARRAY_CANDIDATES = ("magnE", "normE", "magnJ", "magn", "E", "scalars")
+_EFIELD_ARRAY_CANDIDATES = ("magnE", "normE", "magn", "E", "scalars")
 
 # Adjustable in the panel
 EFIELD_SAMPLING_MAX_DISTANCE = 6.0
@@ -59,20 +59,31 @@ def ReadEfieldSurface(path):
 
     point_data = polydata.GetPointData()
     scalars = _SelectEfieldArray(point_data)
-    vtk_vectors = point_data.GetVectors()
-    vectors = numpy_support.vtk_to_numpy(vtk_vectors) if vtk_vectors is not None else None
-
-    if scalars is not None:
-        norms = numpy_support.vtk_to_numpy(scalars)
-        if norms.ndim > 1:
-            norms = np.linalg.norm(norms, axis=1)
-    elif vectors is not None:
-        norms = np.linalg.norm(vectors, axis=1)
-    else:
+    if scalars is None:
         raise ValueError(
             "the surface has no point data to colour by (expected the E-field "
             "magnitude, e.g. 'magnE')"
         )
+
+    number_of_points = polydata.GetNumberOfPoints()
+    components = (1, 3) if scalars.GetName() == "E" else (1,)
+    if (
+        scalars.GetNumberOfComponents() not in components
+        or scalars.GetNumberOfTuples() != number_of_points
+    ):
+        raise ValueError("the E-field values must match the surface points and field components")
+    norms = numpy_support.vtk_to_numpy(scalars)
+    if norms.ndim > 1:
+        norms = np.linalg.norm(norms, axis=1)
+
+    vtk_vectors = point_data.GetArray("E")
+    vectors = None
+    if vtk_vectors is not None and vtk_vectors.GetNumberOfComponents() == 3:
+        if vtk_vectors.GetNumberOfTuples() != number_of_points:
+            raise ValueError("the E-field vectors must match the surface points")
+        vectors = numpy_support.vtk_to_numpy(vtk_vectors)
+        if not np.all(np.isfinite(vectors)):
+            raise ValueError("the E-field vectors must contain finite values")
 
     return polydata, np.asarray(norms, dtype=float), vectors
 
@@ -92,6 +103,11 @@ def _ReadEfieldPolyData(path):
         )
     reader.SetFileName(path)
     reader.Update()
+
+    point_data = reader.GetOutput().GetPointData()
+    vectors = point_data.GetArray("E")
+    if vectors is not None and vectors.GetNumberOfComponents() == 3:
+        point_data.SetActiveVectors("E")
 
     _affine, affine_vtk, _img_shift = sl.Slice().get_world_to_invesalius_vtk_affine(inverse=False)
 
@@ -126,18 +142,15 @@ def ShareGeometry(polydata):
 
 
 def SampleEfieldOntoSurface(
-    source_polydata, norms, target_polydata, max_distance=EFIELD_SAMPLING_MAX_DISTANCE
+    tree, norms, target_polydata, max_distance=EFIELD_SAMPLING_MAX_DISTANCE
 ):
     """Carry the field values of the E-field mesh over to another surface."""
-    from scipy.spatial import cKDTree
-
-    source_points = numpy_support.vtk_to_numpy(source_polydata.GetPoints().GetData())
-    target_points = numpy_support.vtk_to_numpy(target_polydata.GetPoints().GetData())
-    if not len(source_points) or not len(target_points):
+    if not tree.n or not target_polydata.GetNumberOfPoints():
         return np.empty(0), [], np.empty(0, dtype=int), 0.0, float("inf")
 
-    distances, indices = cKDTree(source_points).query(target_points, k=1)
-    within = distances <= max_distance
+    target_points = numpy_support.vtk_to_numpy(target_polydata.GetPoints().GetData())
+    distances, indices = tree.query(target_points, k=1)
+    within = (distances <= max_distance) & np.isfinite(np.asarray(norms)[indices])
 
     source_ids = indices[within]
     values = np.asarray(norms, dtype=float)[source_ids]
@@ -209,18 +222,9 @@ def CreateCutter(polydata):
 
 
 def _SelectEfieldArray(point_data):
-    active = point_data.GetScalars()
-    if active is not None:
-        return active
-
     for name in _EFIELD_ARRAY_CANDIDATES:
         array = point_data.GetArray(name)
         if array is not None:
-            return array
-
-    for i in range(point_data.GetNumberOfArrays()):
-        array = point_data.GetArray(i)
-        if array is not None and array.GetNumberOfComponents() == 1:
             return array
 
     return None
@@ -233,7 +237,9 @@ class SimnibsEfieldVisualizer:
         self.ren = ren
         self.actor_factory = actor_factory
         self.render = render
+        self.painting = SurfacePainting()
         self.source = None
+        self._point_tree = None
         self.targets = []
         self.surface_actor = None
         self.dropping_surface = False
@@ -243,7 +249,6 @@ class SimnibsEfieldVisualizer:
         self.threshold = const.EFIELD_MAX_RANGE_SCALE
         self.highlight = False
         self.maximum = 0.0
-        self.scalar_bar = None
         self.arrows = []
         self._reply = None
         self._bind_events()
@@ -259,8 +264,12 @@ class SimnibsEfieldVisualizer:
         Publisher.subscribe(self.Release, "Remove surface actor from viewer")
         Publisher.subscribe(self.OnCloseProject, "Close project data")
         Publisher.subscribe(self.OnActor, "Send Actor")
+        Publisher.subscribe(self.OnStaticMapRemoved, "Static surface map removed")
+        Publisher.subscribe(self.PublishStaticEfield, "Request static E-field")
+        Publisher.subscribe(self.OnLiveEfield, "Initialize E-field brain")
 
     def dispose(self):
+        self.Remove()
         Publisher.unsubscribe_owner(self)
 
     def Load(
@@ -273,6 +282,8 @@ class SimnibsEfieldVisualizer:
         max_distance=None,
     ):
         polydata, norms, vectors = ReadEfieldSurface(filepath)
+        if not np.any(np.isfinite(norms)):
+            raise ValueError("the E-field surface has no finite magnitude values")
 
         if colormap is not None:
             self.colormap = colormap
@@ -283,15 +294,15 @@ class SimnibsEfieldVisualizer:
         if max_distance is not None:
             self.max_distance = float(max_distance)
 
-        self.source = (polydata, norms, vectors)
         # Nothing chosen at load time means the best surface is picked here.
-        self._Paint(target_surfaces, choose=True)
+        tree = BuildPointTree(polydata)
+        self._Paint(target_surfaces, (polydata, norms, vectors), tree, choose=True)
 
     def SetSurfaces(self, target_surfaces, max_distance=None):
         if max_distance is not None:
             self.max_distance = float(max_distance)
         if self.source is not None:
-            self._Paint(target_surfaces)
+            self._Paint(target_surfaces, self.source, self._point_tree)
 
     def SetColormap(self, colormap):
         self.colormap = colormap
@@ -336,26 +347,55 @@ class SimnibsEfieldVisualizer:
     def OnActor(self, e_field_actor):
         self._reply = e_field_actor
 
-    def _Paint(self, target_surfaces, choose=False):
-        polydata, norms, _vectors = self.source
-        painted, refused = self._Prepare(target_surfaces or [], polydata, norms)
+    def OnStaticMapRemoved(self, surface, surface_map):
+        if any(target.get("map") is surface_map for target in self.targets):
+            self._Clear()
+            self._TellCrossSections([])
+            self.render()
+
+    def OnLiveEfield(self, e_field_brain, painting_token):
+        self.Remove()
+
+    def PublishStaticEfield(self):
+        if not self.targets:
+            return
+        target = self.targets[0]
+        vectors = self.source[2]
+        Publisher.sendMessage(
+            "Update static E-field",
+            polydata=target["display"],
+            values=target["values"],
+            point_ids=target["point_ids"],
+            vectors=None if vectors is None else np.asarray(vectors)[target["source_ids"]],
+            threshold=self.threshold,
+            maximum=self.maximum,
+        )
+
+    def _Paint(self, target_surfaces, source, tree, choose=False):
+        polydata, norms, _vectors = source
+        previous_surface = self.surface_actor
+        painted, refused = self._Prepare(target_surfaces or [], norms, tree)
         if not painted:
             if target_surfaces and self.targets:
                 raise ValueError(self._Refusal(refused))
-            chosen = self._BestSurface(polydata) if choose and not target_surfaces else None
+            chosen = self._BestSurface(tree) if choose and not target_surfaces else None
             if chosen is None:
                 chosen = self._CreateSurface(polydata)
-            painted = self._Prepare([chosen], polydata, norms)[0]
+            painted = self._Prepare([chosen], norms, tree)[0]
             if not painted:
                 raise ValueError("the E-field surface could not be shown")
 
         self._Hide()
+        self.source = source
+        self._point_tree = tree
         self._Show(painted)
+        if previous_surface is not None and previous_surface is not self.surface_actor:
+            self._DropSurface(previous_surface)
         self._DropSurface()
         self._TellCrossSections([target["display"] for target in self.targets])
         self._PublishTargets(refused)
 
-    def _Prepare(self, surface_indexes, polydata, norms):
+    def _Prepare(self, surface_indexes, norms, tree):
         surface_dict = prj.Project().surface_dict
         painted, refused = [], []
         for surface_index in surface_indexes:
@@ -369,7 +409,7 @@ class SimnibsEfieldVisualizer:
                 continue
 
             values, point_ids, source_ids, coverage, closest = SampleEfieldOntoSurface(
-                polydata, norms, geometry, self.max_distance
+                tree, norms, geometry, self.max_distance
             )
             if not point_ids:
                 refused.append((name, closest))
@@ -378,6 +418,7 @@ class SimnibsEfieldVisualizer:
             painted.append(
                 {
                     "actor": actor,
+                    "surface": surface_dict[surface_index],
                     "name": name,
                     "geometry": geometry,
                     "display": ShareGeometry(geometry),
@@ -385,16 +426,13 @@ class SimnibsEfieldVisualizer:
                     "point_ids": point_ids,
                     "source_ids": source_ids,
                     "coverage": coverage,
-                    "mapper": None,
                     "opacity": 1.0,
-                    "backface_culling": 0,
                 }
             )
         return painted, refused
 
-    def _BestSurface(self, polydata):
+    def _BestSurface(self, tree):
         """The surface to use when the user has not chosen one."""
-        tree = BuildPointTree(polydata)
         best, best_rank = None, None
         for surface_index, surface in prj.Project().surface_dict.items():
             geometry = self._Geometry(self._GetSurfaceActor(surface_index))
@@ -433,40 +471,34 @@ class SimnibsEfieldVisualizer:
         return None
 
     def _Show(self, painted):
+        if "E-field" in self.painting.tokens:
+            self.painting.stop("E-field")
         for target in painted:
             actor = target["actor"]
             prop = actor.GetProperty()
-            target["mapper"] = actor.GetMapper()
             target["opacity"] = prop.GetOpacity()
-            target["backface_culling"] = prop.GetBackfaceCulling()
-
-            mapper = vtkPolyDataMapper()
-            mapper.SetInputData(target["display"])
-            mapper.ScalarVisibilityOn()
-            actor.SetMapper(mapper)
-            prop.SetBackfaceCulling(1)
 
         self.targets = painted
-        self.maximum = float(np.max(painted[0]["values"]))
+        self.maximum = max(float(np.max(target["values"])) for target in painted)
         self._Stagger()
         self._Draw()
 
     def _Hide(self):
-        for target in self.targets:
+        targets, self.targets = self.targets, []
+        for target in targets:
             actor = target["actor"]
-            if target["mapper"] is not None:
-                actor.SetMapper(target["mapper"])
             actor.GetProperty().SetOpacity(target["opacity"])
-            actor.GetProperty().SetBackfaceCulling(target["backface_culling"])
-        self.targets = []
+            self.painting.clear_static_map(target["surface"])
 
     def _Clear(self):
+        had_source = self.source is not None
         self._RemoveArrows()
-        if self.scalar_bar is not None:
-            self.ren.RemoveActor2D(self.scalar_bar)
-            self.scalar_bar = None
         self._Hide()
         self.source = None
+        self._point_tree = None
+        if had_source:
+            Publisher.sendMessage("Clear static E-field")
+            self._PublishTargets()
 
     def _Stagger(self):
         """Fade the outer surfaces, as nested ones would otherwise hide the inner ones."""
@@ -475,6 +507,7 @@ class SimnibsEfieldVisualizer:
         if len(targets) < 2:
             for target in targets:
                 target["actor"].GetProperty().SetOpacity(base)
+                Publisher.sendMessage("Update surface presentation", surface=target["surface"])
             return
 
         outer = min(const.SIMNIBS_EFIELD_OUTER_OPACITY, base)
@@ -483,6 +516,7 @@ class SimnibsEfieldVisualizer:
         for rank, target in enumerate(order):
             opacity = outer + (base - outer) * rank / (len(order) - 1)
             target["actor"].GetProperty().SetOpacity(opacity)
+            Publisher.sendMessage("Update surface presentation", surface=target["surface"])
 
     def _Redraw(self):
         if self.targets:
@@ -491,17 +525,23 @@ class SimnibsEfieldVisualizer:
 
     def _Draw(self):
         lut = self._Lut()
-        for target in self.targets:
+        for index, target in enumerate(self.targets):
             self._Colour(target, lut)
-
-        if self.scalar_bar is None:
-            self.scalar_bar = ColorBar(
-                position=(0.82, 0.1), compact=False, title="E (V/m)"
-            ).create_actor()
-            self.ren.AddActor2D(self.scalar_bar)
-        self.scalar_bar.SetLookupTable(lut)
+            target["map"] = SurfaceMap(
+                target["display"],
+                lut,
+                (0.0, self.maximum),
+                "SimNIBS E-field",
+                "V/m",
+                color_array=COLORS_ARRAY_NAME,
+                color_bar=ColorBar(
+                    position=(0.82, 0.1), compact=False, title="E (V/m)", visible=index == 0
+                ),
+            )
+            self.painting.show_static_map(target["surface"], target["map"])
 
         self._ShowArrows()
+        self.PublishStaticEfield()
         self.render()
 
     def _Lut(self):
@@ -540,7 +580,13 @@ class SimnibsEfieldVisualizer:
             above = target["values"] > self.maximum * self.threshold
             rgb = numpy_support.vtk_to_numpy(colors)
             rgb[np.asarray(target["point_ids"])[above]] = _HIGHLIGHT_RGB
-        display.GetPointData().SetScalars(colors)
+        point_data = display.GetPointData()
+        point_data.AddArray(colors)
+        values = np.full(display.GetNumberOfPoints(), np.nan)
+        values[target["point_ids"]] = target["values"]
+        scalars = numpy_support.numpy_to_vtk(values, deep=True)
+        scalars.SetName("magnE")
+        point_data.SetScalars(scalars)
         display.Modified()
 
     def _ShowArrows(self):
@@ -638,12 +684,14 @@ class SimnibsEfieldVisualizer:
         wx.CallAfter(Publisher.sendMessage, "Repopulate surfaces")
         return surface_index
 
-    def _DropSurface(self):
-        actor = self.surface_actor
+    def _DropSurface(self, actor=None):
+        if actor is None:
+            actor = self.surface_actor
         if actor is None or any(t["actor"] is actor for t in self.targets):
             return
 
-        self.surface_actor = None
+        if actor is self.surface_actor:
+            self.surface_actor = None
         surface_index = self._SurfaceIndexFromActor(actor)
         if surface_index is None:
             return
